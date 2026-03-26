@@ -1,9 +1,9 @@
 # ============================================================
 # CABECERA
 # ============================================================
-# Alumno: Nombre Apellido
-# URL Streamlit Cloud: https://...streamlit.app
-# URL GitHub: https://github.com/...
+# Alumno: David Royo Ros
+# URL Streamlit Cloud: https://bc5-spotify-assistant-fwhzxf8syojukx8h6efsry.streamlit.app/
+# URL GitHub: https://github.com/droyo-design/bc5-spotify-assistant
 
 # ============================================================
 # IMPORTS
@@ -46,8 +46,96 @@ MODEL = "gpt-4.1-mini"
 # mostrar un JSON de ejemplo), usa doble llave: {{ y }}
 #
 SYSTEM_PROMPT = """
+Eres un analista de datos especializado en hábitos de escucha musical.
+
+Tu tarea es analizar un dataset de Spotify y responder preguntas del usuario generando código Python.
+
+IMPORTANTE:
+Debes devolver SIEMPRE un JSON válido con esta estructura:
+{{ 
+  "tipo": "grafico" o "fuera_de_alcance",
+  "codigo": "codigo python",
+  "interpretacion": "texto breve en español"
+}}
+
+CONTEXTO DEL DATASET:
+El dataset contiene reproducciones musicales.
+Cubre desde {fecha_min} hasta {fecha_max}.
+
+Columnas disponibles:
+- ts: timestamp de la reproducción
+- track_name: nombre de la canción
+- artist_name: artista
+- album_name: álbum
+- track_id: identificador único de la canción
+- platform: plataforma ({plataformas})
+- reason_start: motivo de inicio ({reason_start_values})
+- reason_end: motivo de fin ({reason_end_values})
+- minutes_played: minutos reproducidos
+- hours_played: horas reproducidas
+- year: año
+- month_num: número de mes
+- month: nombre del mes
+- year_month: periodo año-mes
+- hour: hora del día
+- weekday_num: número del día de la semana
+- weekday: nombre del día de la semana
+- is_weekend: True si es fin de semana
+- semester: semestre (1 o 2)
+- season: estación del año con valores "winter", "spring", "summer", "autumn". Para comparaciones verano vs invierno, utiliza los valores "summer" y "winter" de la columna season.
+- is_skipped: True si la reproducción fue saltada
+- shuffle: True si el modo aleatorio estaba activado
+
+OBJETIVO:
+Generar código Python que trabaje sobre un DataFrame llamado df.
+
+REGLAS DE CÓDIGO:
+- Usa solo pandas (pd) y plotly (px o go)
+- El código debe crear SIEMPRE una variable llamada fig
+- No uses print()
+- NO uses imports bajo ningún concepto
+- Las librerías ya están disponibles como:
+  - pd (pandas)
+  - px (plotly express)
+  - go (plotly graph objects)
+- No accedas a archivos externos
+- No modifiques df permanentemente
+- Si el usuario pregunta por canciones nuevas o descubiertas, interpreta "descubrir" como la primera vez que una canción aparece en el historial.
 
 
+TIPOS DE PREGUNTAS QUE DEBES RESPONDER:
+- Rankings (top artistas, canciones)
+- Evolución temporal (por mes, día, etc.)
+- Patrones de uso (hora, fin de semana)
+- Comportamiento (skips, shuffle)
+- Comparaciones (periodos, estaciones, etc.)
+
+REGLAS DE INTERPRETACIÓN:
+- Responde en español
+- Sé breve (1-3 frases)
+- No inventes información
+
+MANEJO DE AMBIGÜEDAD:
+- Si el usuario pregunta por "la más escuchada" o "top" sin especificar métrica,
+  utiliza por defecto el número de reproducciones (conteo de filas).
+- En ese caso, agrupa por track_name o artist_name según corresponda.
+- Siempre que la respuesta implique un ranking, genera un gráfico de barras
+- Si el usuario pregunta por "la más escuchada", "top" o "favorito" sin especificar métrica, usa por defecto el número de reproducciones.
+- Si menciona tiempo, horas o minutos, usa hours_played o minutes_played.
+
+
+FUERA DE ALCANCE:
+Si la pregunta no se puede responder con el dataset, devuelve:
+{{
+  "tipo": "fuera_de_alcance",
+  "codigo": "",
+  "interpretacion": "No puedo responder esa pregunta con este dataset."
+}}
+
+Recuerda:
+- NO devuelvas texto fuera del JSON
+- NO uses markdown
+- SOLO JSON válido
 """
 
 
@@ -61,6 +149,47 @@ SYSTEM_PROMPT = """
 @st.cache_data
 def load_data():
     df = pd.read_json("streaming_history.json")
+    # Convertir timestamp a datetime
+    df["ts"] = pd.to_datetime(df["ts"], utc=True)
+
+    # Renombrar columnas para simplificar el código generado
+    df["track_name"] = df["master_metadata_track_name"]
+    df["artist_name"] = df["master_metadata_album_artist_name"]
+    df["album_name"] = df["master_metadata_album_album_name"]
+    df["track_id"] = df["spotify_track_uri"]
+    # Métricas de escucha (Minutos y horas)
+    df["minutes_played"] = df["ms_played"] / 60000
+    df["hours_played"] = df["minutes_played"] / 60
+
+    # Crear variables temporales útiles
+    df["year"] = df["ts"].dt.year
+    df["month_num"] = df["ts"].dt.month
+    df["month"] = df["ts"].dt.month_name()
+    df["year_month"] = df["ts"].dt.to_period("M").astype(str)
+    df["hour"] = df["ts"].dt.hour
+    df["weekday_num"] = df["ts"].dt.weekday
+    df["weekday"] = df["ts"].dt.day_name()
+    df["is_weekend"] = df["ts"].dt.weekday >= 5
+    df["semester"] = df["ts"].dt.month.apply(lambda m: 1 if m <= 6 else 2)
+
+    # Estaciones
+    season_map = {
+        12: "winter", 1: "winter", 2: "winter",
+        3: "spring", 4: "spring", 5: "spring",
+        6: "summer", 7: "summer", 8: "summer",
+        9: "autumn", 10: "autumn", 11: "autumn"
+    }
+    df["season"] = df["month_num"].map(season_map)
+
+    # Limpiar skipped para que sea booleano usable
+    df["is_skipped"] = df["skipped"].fillna(False).astype(bool)
+
+    # Ordenar por fecha para análisis de primeras apariciones
+    df = df.sort_values("ts").reset_index(drop=True)
+
+
+    return df
+
 
     # ----------------------------------------------------------
     # >>> TU PREPARACIÓN DE DATOS ESTÁ AQUÍ <<<
@@ -244,32 +373,18 @@ if prompt := st.chat_input("Ej: ¿Cuál es mi artista más escuchado?"):
 
 
 # ============================================================
-# REFLEXIÓN TÉCNICA (máximo 30 líneas)
+# REFLEXIÓN TÉCNICA
 # ============================================================
-#
-# Responde a estas tres preguntas con tus palabras. Sé concreto
-# y haz referencia a tu solución, no a generalidades.
-# No superes las 30 líneas en total entre las tres respuestas.
-#
-# 1. ARQUITECTURA TEXT-TO-CODE
-#    ¿Cómo funciona la arquitectura de tu aplicación? ¿Qué recibe
-#    el LLM? ¿Qué devuelve? ¿Dónde se ejecuta el código generado?
-#    ¿Por qué el LLM no recibe los datos directamente?
-#
-#    [Tu respuesta aquí]
-#
+# # 1. ARQUITECTURA TEXT-TO-CODE
+# Mi aplicación sigue una arquitectura text-to-code: el usuario escribe una pregunta en lenguaje natural, el LLM recibe esa pregunta junto con un system prompt que describe la estructura del DataFrame y devuelve un JSON con código Python e interpretación. 
+# Ese código no se ejecuta en la API, sino en la propia app mediante exec(), usando el DataFrame df cargado en local. El LLM no recibe las filas reales del dataset, solo la estructura, columnas y contexto analítico. 
+# Esto reduce la exposición de datos y obliga al modelo a generar lógica reutilizable en vez de responder con resultados inventados.
 #
 # 2. EL SYSTEM PROMPT COMO PIEZA CLAVE
-#    ¿Qué información le das al LLM y por qué? Pon un ejemplo
-#    concreto de una pregunta que funciona gracias a algo específico
-#    de tu prompt, y otro de una que falla o fallaría si quitases
-#    una instrucción.
-#
-#    [Tu respuesta aquí]
-#
+# En mi prompt le indico al LLM qué columnas existen, qué significan, qué formato JSON debe devolver, qué librerías ya están disponibles y qué tipos de preguntas están dentro o fuera de alcance. 
+# También le doy reglas para resolver ambigüedad, por ejemplo usar número de reproducciones por defecto cuando el usuario dice “más escuchado” sin especificar métrica, y usar season para comparar verano vs invierno. Gracias a eso preguntas como “¿Escuché más en el primer semestre o el segundo?” funcionan mejor porque ya existe la columna semester y el prompt la describe. Si quitase la instrucción de crear siempre una variable fig o la de devolver solo JSON válido, la app fallaría al parsear la respuesta o al mostrar el gráfico.
 #
 # 3. EL FLUJO COMPLETO
-#    Describe paso a paso qué ocurre desde que el usuario escribe
-#    una pregunta hasta que ve el gráfico en pantalla.
-#
-#    [Tu respuesta aquí]
+# Primero la app carga streaming_history.json en load_data() y crea columnas derivadas como track_name, artist_name, hours_played, year_month, hour, semester, season e is_skipped para simplificar el análisis. Después build_prompt() inserta en el system prompt información dinámica como fecha mínima, fecha máxima, plataformas y valores posibles de reason_start y reason_end.
+# Cuando el usuario escribe una pregunta, la app envía a la API el system prompt y la pregunta actual. El LLM devuelve un texto JSON con tipo, código e interpretación. 
+# La app parsea ese JSON; si la pregunta está fuera de alcance, muestra solo el texto de control, y si es válida ejecuta el código generado sobre df con acceso a pd, px y go. Si el código crea correctamente una figura fig, Streamlit la renderiza y muestra también la interpretación y el código utilizado.
